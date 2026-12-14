@@ -1,0 +1,53 @@
+From: Wang Yongsen <wangyongsen@radxa.com>
+Subject: [PATCH] fix(allwinner): a523: allow the boot core to power off
+
+The boot core starts with its dynamic PPU policy set to ON, unlike the
+secondary cores whose policy is OFF. Native CPU_OFF leaves that policy
+unchanged, so a subsequent CPU_ON can wait forever for the core to reach
+OFF. The Linux PSCI checker exercises this sequence during boot.
+
+Allow every A523/A527 core PPU to enter OFF when installing the native
+PSCI operations. Leave the cluster policy and other platforms unchanged.
+This also makes the default configuration's PSCI hotplug tests usable.
+
+Adapted from serg987's Armbian a523-core0-ppu-policy-on-cpu-off.patch
+(2fed875c85e0b5f995b672cd5568c84dcb5accb0), which uses a different native
+PSCI source layout.
+
+Link: https://github.com/armbian/build/blob/main/patch/atf/atf-sun55iw3/a523-core0-ppu-policy-on-cpu-off.patch
+Signed-off-by: Wang Yongsen <wangyongsen@radxa.com>
+---
+ atf/plat/allwinner/common/sunxi_native_pm.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+--- a/atf/plat/allwinner/common/sunxi_native_pm.c
++++ b/atf/plat/allwinner/common/sunxi_native_pm.c
+@@ -15,6 +15,9 @@
+ #include <sunxi_private.h>
+ #ifdef PLAT_sun55i_a523
+ #include <sunxi_cpuidle.h>
++
++#define A523_PPU_PWPR(core) (SUNXI_R_CPUCFG_BASE + ((core) + 2) * 0x1000)
++#define A523_PPU_POLICY_MASK GENMASK(3, 0)
+ #endif
+ 
+ #define SUNXI_WDOG0_CTRL_REG		(SUNXI_R_WDOG_BASE + 0x0010)
+@@ -91,5 +94,18 @@
+ 
+ void sunxi_set_native_psci_ops(const plat_psci_ops_t **psci_ops)
+ {
++#ifdef PLAT_sun55i_a523
++	unsigned int core;
++
++	/*
++	 * Dynamic PPU policy is the lowest permitted power state. CPU0
++	 * starts at ON, which prevents CPU_OFF from completing and makes
++	 * the next CPU_ON wait forever. Secondary cores already allow OFF.
++	 */
++	for (core = 0; core < PLATFORM_CORE_COUNT; core++)
++		mmio_clrbits_32(A523_PPU_PWPR(core), A523_PPU_POLICY_MASK);
++	dsbsy();
++#endif
++
+ 	*psci_ops = &sunxi_native_psci_ops;
+ }
