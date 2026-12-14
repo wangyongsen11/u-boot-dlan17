@@ -1,0 +1,187 @@
+From: Wang Yongsen <wangyongsen@radxa.com>
+Subject: [PATCH] feat(allwinner): a523: support native CPU powerdown idle
+
+The native A523/A527 PSCI backend implements CPU hotplug but has no
+CPU_SUSPEND callbacks. Linux therefore cannot use its PSCI cpuidle
+driver with this firmware.
+
+Accept the original-format CPU powerdown state while leaving higher
+power domains running. Keep the GIC redistributor powered and its wake
+request unmasked, then restore the CPU interface on PSCI warm entry.
+Set INITARCH.AARCH64 for the boot CPU as well as secondary CPUs.
+
+Require a dynamic core PPU with policy OFF and an awake DSU. The native
+CPU_OFF policy fix initializes this policy, so suspend need not save,
+change and restore it on every idle entry. Reject unsupported policies
+and states requiring cluster or system suspend.
+
+Signed-off-by: Wang Yongsen <wangyongsen@radxa.com>
+---
+ atf/plat/allwinner/common/sunxi_native_pm.c        |    8 ++
+ atf/plat/allwinner/common/sunxi_pm.c               |    1 
+ .../allwinner/sun55i_a523/include/sunxi_cpuidle.h  |   13 +++
+ atf/plat/allwinner/sun55i_a523/platform.mk         |    4 +
+ atf/plat/allwinner/sun55i_a523/sunxi_cpuidle.c     |   85 ++++++++++++++++++++
+ 5 files changed, 110 insertions(+), 1 deletion(-)
+diff --git a/atf/plat/allwinner/common/sunxi_native_pm.c b/atf/plat/allwinner/common/sunxi_native_pm.c
+index 208c600..18980df 100644
+--- a/atf/plat/allwinner/common/sunxi_native_pm.c
++++ b/atf/plat/allwinner/common/sunxi_native_pm.c
+@@ -13,6 +13,9 @@
+ #include <sunxi_gic.h>
+ #include <sunxi_mmap.h>
+ #include <sunxi_private.h>
++#ifdef PLAT_sun55i_a523
++#include <sunxi_cpuidle.h>
++#endif
+ 
+ #define SUNXI_WDOG0_CTRL_REG		(SUNXI_R_WDOG_BASE + 0x0010)
+ #define SUNXI_WDOG0_CFG_REG		(SUNXI_R_WDOG_BASE + 0x0014)
+@@ -76,6 +79,11 @@ static const plat_psci_ops_t sunxi_native_psci_ops = {
+ 	.pwr_domain_on			= sunxi_pwr_domain_on,
+ 	.pwr_domain_off			= sunxi_pwr_domain_off,
+ 	.pwr_domain_on_finish		= sunxi_pwr_domain_on_finish,
++#ifdef PLAT_sun55i_a523
++	.pwr_domain_suspend		= sunxi_cpu_suspend,
++	.pwr_domain_suspend_finish	= sunxi_cpu_suspend_finish,
++	.validate_power_state		= sunxi_validate_cpu_suspend,
++#endif
+ 	.system_off			= sunxi_system_off,
+ 	.system_reset			= sunxi_system_reset,
+ 	.validate_ns_entrypoint		= sunxi_validate_ns_entrypoint,
+diff --git a/atf/plat/allwinner/common/sunxi_pm.c b/atf/plat/allwinner/common/sunxi_pm.c
+index ebc406b..85c4d3e 100644
+--- a/atf/plat/allwinner/common/sunxi_pm.c
++++ b/atf/plat/allwinner/common/sunxi_pm.c
+@@ -64,7 +64,6 @@ int plat_setup_psci_ops(uintptr_t sec_entrypoint,
+ 		INFO("PSCI: Suspend is available via SCPI\n");
+ 		psci_is_scpi = true;
+ 	} else {
+-		INFO("PSCI: Suspend is unavailable\n");
+ 		sunxi_set_native_psci_ops(psci_ops);
+ 	}
+ 
+diff --git a/atf/plat/allwinner/sun55i_a523/include/sunxi_cpuidle.h b/atf/plat/allwinner/sun55i_a523/include/sunxi_cpuidle.h
+new file mode 100644
+index 0000000..47b36a6
+--- /dev/null
++++ b/atf/plat/allwinner/sun55i_a523/include/sunxi_cpuidle.h
+@@ -0,0 +1,13 @@
++/* SPDX-License-Identifier: BSD-3-Clause */
++
++#ifndef SUNXI_CPUIDLE_H
++#define SUNXI_CPUIDLE_H
++
++#include <lib/psci/psci.h>
++
++int sunxi_validate_cpu_suspend(unsigned int power_state,
++			       psci_power_state_t *req_state);
++void sunxi_cpu_suspend(const psci_power_state_t *target_state);
++void sunxi_cpu_suspend_finish(const psci_power_state_t *target_state);
++
++#endif /* SUNXI_CPUIDLE_H */
+diff --git a/atf/plat/allwinner/sun55i_a523/platform.mk b/atf/plat/allwinner/sun55i_a523/platform.mk
+index b6ee15b..9902bdb 100644
+--- a/atf/plat/allwinner/sun55i_a523/platform.mk
++++ b/atf/plat/allwinner/sun55i_a523/platform.mk
+@@ -18,5 +18,9 @@ STANDALONE_WATCHDOG := 1
+ include plat/allwinner/common/allwinner-common.mk
+ include plat/allwinner/common/allwinner-common-a55.mk
+ 
++ifeq (${SUNXI_PSCI_USE_NATIVE},1)
++BL31_SOURCES		+=	${AW_PLAT}/${PLAT}/sunxi_cpuidle.c
++endif
++
+ # Put NOBITS memory in the first 64K of SRAM A2, overwriting U-Boot's SPL.
+ SEPARATE_NOBITS_REGION	:=	1
+diff --git a/atf/plat/allwinner/sun55i_a523/sunxi_cpuidle.c b/atf/plat/allwinner/sun55i_a523/sunxi_cpuidle.c
+new file mode 100644
+index 0000000..faa930c
+--- /dev/null
++++ b/atf/plat/allwinner/sun55i_a523/sunxi_cpuidle.c
+@@ -0,0 +1,85 @@
++/*
++ * Copyright (c) 2026, Radxa Computer (Shenzhen) Co., Ltd.
++ *
++ * SPDX-License-Identifier: BSD-3-Clause
++ */
++
++#include <assert.h>
++
++#include <platform_def.h>
++
++#include <arch_helpers.h>
++#include <drivers/arm/gicv3.h>
++#include <lib/mmio.h>
++#include <lib/utils_def.h>
++#include <plat/common/platform.h>
++
++#include <sunxi_cpuidle.h>
++#include <sunxi_mmap.h>
++
++#define INITARCH_REG(cpu)		(SUNXI_CPUCFG_BASE + 0x20 + (cpu) * 4)
++#define HOTPLUG_CONTROL_REG(cpu)	(SUNXI_R_CPUCFG_BASE + 0x200 + (cpu) * 4)
++#define HOTPLUG_POWERMODE_REG(cpu)	(SUNXI_R_CPUCFG_BASE + 0x220 + (cpu) * 4)
++#define PPU_PWPR(domain)		(SUNXI_R_CPUCFG_BASE + 0x1000 + \
++					 (domain) * 0x1000)
++
++#define GIC_WAKEUP_DISABLE	BIT(1)
++#define INITARCH_AARCH64		BIT(0)
++#define POWER_ON			BIT(0)
++#define PPU_DYNAMIC_POLICY	BIT(8)
++#define PPU_POLICY_MASK		U(0xf)
++#define PPU_POLICY_ON		U(8)
++#define CPU_POWERDOWN_STATE	U(0x00010000)
++
++int sunxi_validate_cpu_suspend(unsigned int power_state,
++			       psci_power_state_t *req_state)
++{
++	unsigned int cpu = plat_my_core_pos();
++	unsigned int level;
++
++	/* Only original-format, CPU-level powerdown is implemented. */
++	if (power_state != CPU_POWERDOWN_STATE) {
++		return PSCI_E_INVALID_PARAMS;
++	}
++
++	/* Native PM initializes the core policy to OFF and keeps the DSU on. */
++	if ((mmio_read_32(PPU_PWPR(cpu + 1)) &
++	     (PPU_DYNAMIC_POLICY | PPU_POLICY_MASK)) != PPU_DYNAMIC_POLICY ||
++	    (mmio_read_32(PPU_PWPR(0)) & PPU_POLICY_MASK) != PPU_POLICY_ON) {
++		return PSCI_E_INVALID_PARAMS;
++	}
++
++	for (level = 0; level <= PLAT_MAX_PWR_LVL; level++) {
++		req_state->pwr_domain_state[level] = PSCI_LOCAL_STATE_RUN;
++	}
++	req_state->pwr_domain_state[PSCI_CPU_PWR_LVL] = PLAT_MAX_OFF_STATE;
++
++	return PSCI_E_SUCCESS;
++}
++
++void sunxi_cpu_suspend(const psci_power_state_t *target_state)
++{
++	unsigned int cpu = plat_my_core_pos();
++
++	assert(is_local_state_off(target_state->pwr_domain_state[PSCI_CPU_PWR_LVL]));
++
++	/* CPU0 reached AArch64 through RMR, without the CPU_ON setup. */
++	mmio_setbits_32(INITARCH_REG(cpu), INITARCH_AARCH64);
++
++	/* Keep the redistributor powered so pending interrupts can wake us. */
++	gicv3_cpuif_disable(cpu);
++	mmio_clrbits_32(HOTPLUG_POWERMODE_REG(cpu), POWER_ON);
++	mmio_clrbits_32(HOTPLUG_CONTROL_REG(cpu), GIC_WAKEUP_DISABLE);
++
++	dsbsy();
++}
++
++void sunxi_cpu_suspend_finish(const psci_power_state_t *target_state)
++{
++	unsigned int cpu = plat_my_core_pos();
++
++	assert(is_local_state_off(target_state->pwr_domain_state[PSCI_CPU_PWR_LVL]));
++
++	/* The redistributor and its interrupt configuration were retained. */
++	gicv3_cpuif_enable(cpu);
++}
